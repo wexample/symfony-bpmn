@@ -73,9 +73,22 @@ class BpmnRegistry
         return $this->compiled[$processId] ??= $this->compiler->compile($this->getDefinitions($processId), $this->get($processId));
     }
 
+    /**
+     * What is found in the process, and what is said of its file as a
+     * whole: the validator checks every process of the file, and what is
+     * wrong in another one is not this one's.
+     */
     public function validate(string $processId): ValidationReport
     {
-        return (new BpmnValidator())->validate($this->getDefinitions($processId));
+        $report = new ValidationReport();
+
+        foreach ((new BpmnValidator())->validate($this->getDefinitions($processId))->getIssues() as $issue) {
+            if ($issue->processId === null || $issue->processId === $processId) {
+                $report->add($issue);
+            }
+        }
+
+        return $report;
     }
 
     /**
@@ -101,7 +114,10 @@ class BpmnRegistry
             return $this->processes;
         }
 
-        $this->processes = [];
+        // Kept only once every file is read: a file that fails leaves
+        // nothing behind, and the next call reads them all again rather
+        // than answering those read before it.
+        $processes = [];
         $reader = new BpmnXmlReader();
 
         foreach ($this->paths as $path) {
@@ -109,15 +125,15 @@ class BpmnRegistry
                 $definitions = $reader->readFile($file);
 
                 foreach ($definitions->getProcesses() as $id => $process) {
-                    if (isset($this->processes[$id])) {
-                        throw new BpmnRuntimeException(sprintf('Process "%s" is in both "%s" and "%s".', $id, $this->processes[$id][2], $file));
+                    if (isset($processes[$id])) {
+                        throw new BpmnRuntimeException(sprintf('Process "%s" is in both "%s" and "%s".', $id, $processes[$id][2], $file));
                     }
 
-                    $this->processes[$id] = [$definitions, $process, $file];
+                    $processes[$id] = [$definitions, $process, $file];
                 }
             }
         }
 
-        return $this->processes;
+        return $this->processes = $processes;
     }
 }
