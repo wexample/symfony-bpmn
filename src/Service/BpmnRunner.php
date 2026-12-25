@@ -311,7 +311,6 @@ class BpmnRunner
 
     private function apply(BpmnSubjectInterface $subject, CompiledProcess $compiled, Workflow $workflow, CompiledTransition $transition): void
     {
-        $before = array_keys($subject->getBpmnMarking());
         $workflow->apply($subject, $transition->name);
         $processId = $compiled->process->getId();
 
@@ -329,11 +328,14 @@ class BpmnRunner
         }
 
         // The timers of where it waits now: one per timer event, whichever
-        // way it then goes.
+        // way it then goes. Every place the transition leads to, marked
+        // before or not: a task left and entered again by one transition —
+        // a reminder coming back to it — waits anew, and so does a place
+        // another token already waits at.
         $now = new DateTimeImmutable();
         $scheduled = [];
 
-        foreach (array_diff(array_keys($subject->getBpmnMarking()), $before) as $place) {
+        foreach ($transition->to as $place) {
             foreach ($compiled->getTransitionsFrom($place) as $next) {
                 if ($next->isTimed() && ! isset($scheduled[$next->node]) && ($fireAt = $this->getFireDate($subject, $next, $now)) !== null) {
                     $scheduled[$next->node] = true;

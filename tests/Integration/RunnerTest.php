@@ -2,6 +2,7 @@
 
 namespace Wexample\SymfonyBpmn\Tests\Integration;
 
+use Wexample\PhpBpmn\Class\Builder\ProcessBuilder;
 use Wexample\SymfonyBpmn\Exception\BpmnRuntimeException;
 use Wexample\SymfonyBpmn\Tests\Fixtures\App\Entity\Folder;
 use Wexample\SymfonyBpmn\Tests\Fixtures\App\Handler\PlatformHandler;
@@ -197,6 +198,69 @@ class RunnerTest extends AbstractBpmnTestCase
 
         $runner->fireTimer($visit, 'no_answer');
         $this->assertSame(['given_up'], $runner->getWaitingNodes($visit));
+    }
+
+    public function testAReminderComingBackToItsTaskThroughAThrowEventIsScheduledAgain(): void
+    {
+        // The reminder is a throw event passed on the way back, no task of
+        // its own: one transition leaves the task and enters it again.
+        self::getContainer()->get('test.registry')->register(
+            ProcessBuilder::create('reminded_approval', 'Reminded approval')
+                ->lane('approver', 'Approver', ['role' => 'ROLE_APPROVER'])
+                ->startEvent('asked', 'Approval asked', 'approver')
+                ->userTask('approve', 'Approve', 'approver')
+                ->endEvent('approved', 'Approved', 'approver')
+                ->boundaryTimer('silent', 'A day without answer', 'approve', 'P1D')
+                ->messageThrowEvent('remind', 'Remind the approver')
+                ->connectTo('approve')
+                ->build()
+        );
+
+        $request = $this->folder();
+        $runner = $this->runner();
+
+        $this->signIn('ROLE_APPROVER');
+        $runner->start($request, 'reminded_approval');
+        $this->assertSame(['silent'], $this->timers()->getTransitions());
+
+        // A day later: reminded, waited for again — a timer anew.
+        $this->assertTrue($runner->fireTimer($request, 'silent'));
+        $this->assertSame(['approve'], $runner->getWaitingNodes($request));
+        $this->assertSame(['remind'], $this->messageNodes());
+        $this->assertSame(['silent', 'silent'], $this->timers()->getTransitions());
+    }
+
+    public function testASecondArrivalAtATaskAlreadyWaitedAtSchedulesItsTimerToo(): void
+    {
+        // Two checks done side by side lead to the same task, with no join:
+        // it is waited at twice, each time with its own delay.
+        self::getContainer()->get('test.registry')->register(
+            ProcessBuilder::create('double_filing', 'Double filing')
+                ->lane('clerk', 'Clerk', ['role' => 'ROLE_CLERK'])
+                ->startEvent('opened', 'Opened', 'clerk')
+                ->parallelGateway('both_checks')
+                ->userTask('first_check', 'First check', 'clerk')
+                ->userTask('file', 'File', 'clerk')
+                ->endEvent('filed', 'Filed', 'clerk')
+                ->from('both_checks')
+                ->userTask('second_check', 'Second check', 'clerk')
+                ->connectTo('file')
+                ->boundaryTimer('unfiled', 'Two days unfiled', 'file', 'P2D')
+                ->endEvent('dropped', 'Dropped', 'clerk')
+                ->build()
+        );
+
+        $folder = $this->folder();
+        $runner = $this->runner();
+
+        $this->signIn('ROLE_CLERK');
+        $runner->start($folder, 'double_filing');
+        $runner->complete($folder, 'first_check');
+        $this->assertSame(['unfiled'], $this->timers()->getTransitions());
+
+        $runner->complete($folder, 'second_check');
+        $this->assertSame(['file' => 2], $folder->getBpmnMarking());
+        $this->assertSame(['unfiled', 'unfiled'], $this->timers()->getTransitions());
     }
 
     public function testARefusedStartLeavesNoProcessOnTheSubject(): void
