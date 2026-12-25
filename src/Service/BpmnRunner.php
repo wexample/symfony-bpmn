@@ -7,6 +7,7 @@ use DateTimeInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Symfony\Component\DependencyInjection\Attribute\AutowireIterator;
 use Symfony\Component\Workflow\Workflow;
+use Throwable;
 use Wexample\PhpBpmn\Class\Element\Event;
 use Wexample\PhpBpmn\Class\Element\Task;
 use Wexample\PhpBpmn\Enum\EventDefinitionType;
@@ -66,11 +67,12 @@ class BpmnRunner
         }
 
         $compiled = $this->registry->compile($processId);
+        $before = $this->getState($subject);
         $subject->setBpmnProcessId($processId);
         $subject->setBpmnMarking([$compiled->initialPlace => 1]);
         $this->mergeVariables($subject, $variables);
 
-        $this->applyFirst($subject, $compiled, $compiled->getTransitionsOf($compiled->initialPlace), sprintf('Process "%s" cannot start', $processId));
+        $this->applyFirst($subject, $compiled, $compiled->getTransitionsOf($compiled->initialPlace), sprintf('Process "%s" cannot start', $processId), $before);
     }
 
     /**
@@ -84,7 +86,6 @@ class BpmnRunner
     public function complete(BpmnSubjectInterface $subject, string $nodeId, array $variables = [], ?string $transition = null): CompiledTransition
     {
         $compiled = $this->getCompiled($subject);
-        $this->mergeVariables($subject, $variables);
 
         $candidates = array_values(array_filter(
             $compiled->getTransitionsOf($nodeId),
@@ -96,7 +97,10 @@ class BpmnRunner
             throw new BpmnRuntimeException(sprintf('"%s" is nothing to complete in process "%s".', $nodeId, $compiled->process->getId()));
         }
 
-        return $this->applyFirst($subject, $compiled, $candidates, sprintf('"%s" cannot be completed now', $nodeId));
+        $before = $this->getState($subject);
+        $this->mergeVariables($subject, $variables);
+
+        return $this->applyFirst($subject, $compiled, $candidates, sprintf('"%s" cannot be completed now', $nodeId), $before);
     }
 
     /**
@@ -111,11 +115,12 @@ class BpmnRunner
     public function receive(BpmnSubjectInterface $subject, string $message, array $variables = []): bool
     {
         $compiled = $this->getCompiled($subject);
+        $before = $subject->getBpmnVariables();
         $this->mergeVariables($subject, $variables);
 
         $waiting = array_values(array_filter($compiled->transitions, static fn (CompiledTransition $transition) => $transition->message === $message));
 
-        return $this->actor->asSystem(function () use ($subject, $compiled, $waiting) {
+        return $this->actor->asSystem(function () use ($subject, $compiled, $waiting, $before) {
             $workflow = $this->workflows->get($compiled->process->getId());
 
             foreach ($waiting as $transition) {
@@ -126,6 +131,9 @@ class BpmnRunner
                     return true;
                 }
             }
+
+            // Nothing waited for it: what it brought is not kept either.
+            $subject->setBpmnVariables($before);
 
             return false;
         });
@@ -257,8 +265,9 @@ class BpmnRunner
 
     /**
      * @param list<CompiledTransition> $candidates
+     * @param array{?string, array<string, int>, array<string, mixed>} $before the state the subject goes back to when none is taken
      */
-    private function applyFirst(BpmnSubjectInterface $subject, CompiledProcess $compiled, array $candidates, string $error): CompiledTransition
+    private function applyFirst(BpmnSubjectInterface $subject, CompiledProcess $compiled, array $candidates, string $error, array $before): CompiledTransition
     {
         $workflow = $this->workflows->get($compiled->process->getId());
         $transition = $this->firstEnabled($subject, $workflow, $candidates);
@@ -271,6 +280,11 @@ class BpmnRunner
                     $reasons[] = $candidate->name . ': ' . $blocker->getMessage();
                 }
             }
+
+            // The variables had to be there for the conditions to read them:
+            // refused, the step leaves none of them, nor the process it
+            // started, for a later flush to write.
+            $this->setState($subject, $before);
 
             throw new BpmnRuntimeException($error . ($reasons ? ' — ' . implode('; ', array_unique($reasons)) : '.'));
         }
@@ -347,6 +361,17 @@ class BpmnRunner
 
         $value = $this->conditions->evaluateValue($subject, $expression);
 
+        // A date kept in the variables comes back from their JSON column as
+        // the array a DateTime is encoded to: it is that date still, once
+        // the subject is read again by whoever fires the timer before.
+        if (is_array($value) && isset($value['date'], $value['timezone_type'], $value['timezone'])) {
+            try {
+                $value = DateTimeImmutable::__set_state($value);
+            } catch (Throwable) {
+                return null;
+            }
+        }
+
         if ($value instanceof DateTimeInterface) {
             return DateTimeImmutable::createFromInterface($value);
         }
@@ -389,6 +414,26 @@ class BpmnRunner
         if ($variables) {
             $subject->setBpmnVariables(array_replace($subject->getBpmnVariables(), $variables));
         }
+    }
+
+    /**
+     * @return array{?string, array<string, int>, array<string, mixed>} the process, the marking and the variables
+     */
+    private function getState(BpmnSubjectInterface $subject): array
+    {
+        return [$subject->getBpmnProcessId(), $subject->getBpmnMarking(), $subject->getBpmnVariables()];
+    }
+
+    /**
+     * @param array{?string, array<string, int>, array<string, mixed>} $state
+     */
+    private function setState(BpmnSubjectInterface $subject, array $state): void
+    {
+        [$processId, $marking, $variables] = $state;
+
+        $subject->setBpmnProcessId($processId);
+        $subject->setBpmnMarking($marking);
+        $subject->setBpmnVariables($variables);
     }
 
     private function getCompiled(BpmnSubjectInterface $subject): CompiledProcess

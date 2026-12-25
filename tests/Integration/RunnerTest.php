@@ -3,6 +3,7 @@
 namespace Wexample\SymfonyBpmn\Tests\Integration;
 
 use Wexample\SymfonyBpmn\Exception\BpmnRuntimeException;
+use Wexample\SymfonyBpmn\Tests\Fixtures\App\Entity\Folder;
 use Wexample\SymfonyBpmn\Tests\Fixtures\App\Handler\PlatformHandler;
 
 class RunnerTest extends AbstractBpmnTestCase
@@ -154,6 +155,32 @@ class RunnerTest extends AbstractBpmnTestCase
         $this->assertSame(['visited'], $runner->getWaitingNodes($visit));
     }
 
+    public function testADateKeptInTheVariablesSchedulesItsTimerOnceTheSubjectIsReadAgain(): void
+    {
+        $entityManager = self::getContainer()->get('doctrine')->getManager();
+        $visit = $this->folder();
+        $runner = $this->runner();
+
+        $this->signIn('ROLE_PROSPECT');
+        $runner->start($visit, 'visit_booking');
+        $this->signIn('ROLE_AGENT');
+        $runner->complete($visit, 'qualify');
+        $runner->receive($visit, 'slot_chosen', ['visit_at' => '2026-10-20T10:00:00+00:00']);
+
+        // Saved by the request that booked, read again by the worker firing
+        // the timer: the hour before, kept as a DateTime, comes back as what
+        // the JSON column made of it.
+        $entityManager->persist($visit);
+        $entityManager->flush();
+        $entityManager->clear();
+        $visit = $entityManager->find(Folder::class, $visit->getId());
+
+        $runner->fireTimer($visit, 'day_before');
+        $this->assertSame(['hour_before'], $runner->getWaitingNodes($visit));
+        $this->assertSame('hour_before', end($this->timers()->scheduled)[0]);
+        $this->assertSame('2026-10-20T09:00:00+00:00', end($this->timers()->scheduled)[1]->format(DATE_ATOM));
+    }
+
     public function testASilentProspectIsRelaunchedOnceThenGivenUp(): void
     {
         $visit = $this->folder();
@@ -170,6 +197,59 @@ class RunnerTest extends AbstractBpmnTestCase
 
         $runner->fireTimer($visit, 'no_answer');
         $this->assertSame(['given_up'], $runner->getWaitingNodes($visit));
+    }
+
+    public function testARefusedStartLeavesNoProcessOnTheSubject(): void
+    {
+        $request = $this->folder();
+
+        // Not the agent's to start: no process, no place and no variable is
+        // left on what a later flush would write.
+        $this->signIn('ROLE_AGENT');
+        $this->expectRefusal(
+            fn () => $this->runner()->start($request, 'maintenance_request', ['quote' => 50]),
+            'cannot start'
+        );
+
+        $this->assertNull($request->getBpmnProcessId());
+        $this->assertSame([], $request->getBpmnMarking());
+        $this->assertSame([], $request->getBpmnVariables());
+    }
+
+    public function testARefusedStepKeepsNoneOfItsVariables(): void
+    {
+        $request = $this->folder();
+        $runner = $this->runner();
+
+        $this->signIn('ROLE_TENANT');
+        $runner->start($request, 'maintenance_request');
+        $variables = $request->getBpmnVariables();
+
+        // Not the tenant's to give the quote: the one sent with the refused
+        // step, and the approval slipped in with it, are not kept.
+        $this->expectRefusal(
+            fn () => $runner->complete($request, 'get_quote', ['quote' => 50, 'approved' => true]),
+            'Not done by someone of its lane'
+        );
+        $this->assertSame($variables, $request->getBpmnVariables());
+
+        // What is accepted is kept, as ever.
+        $this->signIn('ROLE_AGENT');
+        $runner->complete($request, 'get_quote', ['quote' => 150]);
+        $this->assertSame(150, $request->getBpmnVariables()['quote']);
+    }
+
+    public function testAMessageNothingWaitsForBringsNoVariable(): void
+    {
+        $request = $this->folder();
+        $runner = $this->runner();
+
+        $this->signIn('ROLE_TENANT');
+        $runner->start($request, 'maintenance_request');
+        $variables = $request->getBpmnVariables();
+
+        $this->assertFalse($runner->receive($request, 'works_done', ['approved' => true]));
+        $this->assertSame($variables, $request->getBpmnVariables());
     }
 
     public function testAStartedSubjectIsNotStartedAgain(): void
